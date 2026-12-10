@@ -13,13 +13,17 @@ using PepperDash.Essentials.Core.Routing;
 using PepperDash.Essentials.Devices.Displays;
 
 #if SERIES4
+using Newtonsoft.Json;
 using TwoWayDisplayBase = PepperDash.Essentials.Devices.Common.Displays.TwoWayDisplayBase;
 #endif
 
 namespace PepperDash.Plugins.SharpDisplay
 {
-	public class SharpDisplayController : TwoWayDisplayBase, IBasicVolumeWithFeedback, ICommunicationMonitor, 
+	public class SharpDisplayController : TwoWayDisplayBase, IBasicVolumeWithFeedback, ICommunicationMonitor,
 		IInputHdmi1, IInputHdmi2, IInputHdmi3, IInputDisplayPort1, IInputVga1,
+#if SERIES4
+		IBasicVideoMuteWithFeedback,
+#endif
 		IBridgeAdvanced
 	{
 
@@ -48,6 +52,8 @@ namespace PepperDash.Plugins.SharpDisplay
 		private bool _pollVolume;
 		private string _lastCommandSent;
         private bool _isLeftJustified;
+		private SharpVideoMuteConfig _videoMute;
+		private bool _isVideoMuted;
         public bool ZeroPadCommands { get; private set; }
         public bool PadCommands { get; private set; } 
 
@@ -76,6 +82,7 @@ namespace PepperDash.Plugins.SharpDisplay
 
 			_pollVolume = props.PollVolume;
             _isLeftJustified = props.IsLeftJustified;
+			_videoMute = props.VideoMute;
 
 			InputNumberFeedback = new IntFeedback(() => _inputNumber);
 
@@ -299,7 +306,29 @@ namespace PepperDash.Plugins.SharpDisplay
 
 		public void LinkToApi(BasicTriList trilist, uint joinStart, string joinMapKey, EiscApiAdvanced bridge)
 		{
+#if SERIES4
+			// Standard display joins plus video mute on 21-23 (see SharpDisplayJoinMap)
+			var joinMap = new SharpDisplayJoinMap(joinStart);
+
+			var joinMapSerialized = JoinMapHelper.GetSerializedJoinMapForDevice(joinMapKey);
+			if (!string.IsNullOrEmpty(joinMapSerialized))
+				joinMap = JsonConvert.DeserializeObject<SharpDisplayJoinMap>(joinMapSerialized);
+
+			if (bridge != null)
+				bridge.AddJoinMap(Key, joinMap);
+
+			LinkDisplayToApi(this, trilist, joinMap);
+
+			trilist.SetSigTrueAction(joinMap.VideoMuteOff.JoinNumber, VideoMuteOff);
+			trilist.SetSigTrueAction(joinMap.VideoMuteOn.JoinNumber, VideoMuteOn);
+			trilist.SetSigTrueAction(joinMap.VideoMuteToggle.JoinNumber, VideoMuteToggle);
+
+			VideoMuteIsOn.LinkComplementInputSig(trilist.BooleanInput[joinMap.VideoMuteOff.JoinNumber]);
+			VideoMuteIsOn.LinkInputSig(trilist.BooleanInput[joinMap.VideoMuteOn.JoinNumber]);
+			VideoMuteIsOn.LinkInputSig(trilist.BooleanInput[joinMap.VideoMuteToggle.JoinNumber]);
+#else
 			LinkDisplayToApi(this, trilist, joinStart, joinMapKey, bridge);
+#endif
 		}
 
 		#endregion
@@ -363,6 +392,9 @@ namespace PepperDash.Plugins.SharpDisplay
 
 			MuteFeedback = new BoolFeedback(() => IsMuted);
 			VolumeLevelFeedback = new IntFeedback(() => _volumeLevelForSig);
+#if SERIES4
+			VideoMuteIsOn = new BoolFeedback(() => _isVideoMuted);
+#endif
 
 			AddRoutingInputPort(
 				new RoutingInputPort(RoutingPortNames.HdmiIn1, eRoutingSignalType.Audio | eRoutingSignalType.Video,
@@ -418,6 +450,21 @@ namespace PepperDash.Plugins.SharpDisplay
 				Debug.Console(2, this, "ProcessResponse data[0] = {0}, exiting", data[0]);
 				return;
 			}
+
+#if SERIES4
+			if (VideoMuteSupported && last == _videoMute.Command)
+			{
+				if (data.Contains("OK"))
+				{
+					if (_videoMute.Poll) VideoMuteGet();
+				}
+				else
+				{
+					UpdateVideoMuteFb(data[0]);
+				}
+				return;
+			}
+#endif
 
 			switch (last)
 			{
@@ -838,6 +885,112 @@ namespace PepperDash.Plugins.SharpDisplay
 
 		#endregion
 
+#if SERIES4
+		#region Video Mute
+
+		/// <summary>
+		/// Video (picture) mute state. Set when a command is sent, and from poll responses when videoMute.poll is true.
+		/// </summary>
+		public BoolFeedback VideoMuteIsOn { get; private set; }
+
+		private bool VideoMuteSupported
+		{
+			get { return _videoMute != null && !string.IsNullOrEmpty(_videoMute.Command); }
+		}
+
+		private string VideoMuteOnValue
+		{
+			get { return string.IsNullOrEmpty(_videoMute.OnValue) ? "1" : _videoMute.OnValue; }
+		}
+
+		private string VideoMuteOffValue
+		{
+			get { return string.IsNullOrEmpty(_videoMute.OffValue) ? "0" : _videoMute.OffValue; }
+		}
+
+		/// <summary>
+		/// Turns video mute on
+		/// </summary>
+		public void VideoMuteOn()
+		{
+			SetVideoMute(true);
+		}
+
+		/// <summary>
+		/// Turns video mute off
+		/// </summary>
+		public void VideoMuteOff()
+		{
+			SetVideoMute(false);
+		}
+
+		/// <summary>
+		/// Toggles video mute
+		/// </summary>
+		public void VideoMuteToggle()
+		{
+			SetVideoMute(!_isVideoMuted);
+		}
+
+		/// <summary>
+		/// Polls video mute (only if the configured command answers a "????" query)
+		/// </summary>
+		public void VideoMuteGet()
+		{
+			if (!VideoMuteSupported) return;
+			SendData(_videoMute.Command, "????");
+		}
+
+		private void SetVideoMute(bool on)
+		{
+			if (!VideoMuteSupported)
+			{
+				Debug.Console(1, this, "Video mute requested, but videoMute.command isn't set in this display's config");
+				return;
+			}
+
+			SendData(_videoMute.Command, on ? VideoMuteOnValue : VideoMuteOffValue);
+
+			_isVideoMuted = on;
+			VideoMuteIsOn.FireUpdate();
+		}
+
+		/// <summary>
+		/// Process video mute feedback from a poll response
+		/// </summary>
+		/// <param name="s">response from device</param>
+		private void UpdateVideoMuteFb(string s)
+		{
+			var value = s.Trim();
+			bool state;
+
+			if (MatchesValue(value, VideoMuteOnValue))
+				state = true;
+			else if (MatchesValue(value, VideoMuteOffValue))
+				state = false;
+			else
+			{
+				Debug.Console(2, this, "UpdateVideoMuteFb: unexpected response '{0}'", value);
+				return;
+			}
+
+			if (state == _isVideoMuted) return;
+
+			_isVideoMuted = state;
+			VideoMuteIsOn.FireUpdate();
+		}
+
+		private static bool MatchesValue(string response, string expected)
+		{
+			int r, e;
+			if (int.TryParse(response, out r) && int.TryParse(expected.Trim(), out e))
+				return r == e; // "0001" matches "1"
+			return string.Equals(response, expected.Trim(), StringComparison.OrdinalIgnoreCase);
+		}
+
+		#endregion
+#endif
+
 		/// <summary>
 		/// Starts the Poll Ring
 		/// </summary>
@@ -850,6 +1003,14 @@ namespace PepperDash.Plugins.SharpDisplay
 				PowerGet();
 				CrestronEnvironment.Sleep(2000);
 				InputGet();
+
+#if SERIES4
+				if (VideoMuteSupported && _videoMute.Poll)
+				{
+					CrestronEnvironment.Sleep(2000);
+					VideoMuteGet();
+				}
+#endif
 
 				if (!_pollVolume) return;
 
