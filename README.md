@@ -108,7 +108,35 @@ Command Structure
 "POWR1\x0D\x0A";
 ```
 
+### Video Mute (4-Series)
 
+The picture-mute command differs between Sharp models, so video mute is off unless `videoMute.command` is set to the command in your model's RS-232 command table. It's sent like the other commands, with the same padding rules.
+
+```json
+"videoMute": {
+  "command": "XXXX",
+  "onValue": "1",
+  "offValue": "0",
+  "poll": false
+}
+```
+
+| Property | Default | |
+|---|---|---|
+| `command` | (none) | 4-character command that blanks the picture. Required. |
+| `onValue` | `"1"` | Parameter that turns video mute on |
+| `offValue` | `"0"` | Parameter that turns video mute off |
+| `poll` | `false` | Query `command????` with the regular poll, if the model answers that query |
+
+The state follows the last command sent, and the poll response when `poll` is true.
+
+Bridge joins (digital, from the bridge's join start). They match `epi-panasonic-display`; the standard display joins 5-7 are volume.
+
+| Join | Name | From SIMPL | To SIMPL |
+|---|---|---|---|
+| 21 | VideoMuteOff | video mute off | high while video mute is off |
+| 22 | VideoMuteOn | video mute on | high while video mute is on |
+| 23 | VideoMuteToggle | toggle video mute | high while video mute is on |
 
 ## License
 
